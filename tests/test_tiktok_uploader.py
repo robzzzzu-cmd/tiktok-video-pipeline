@@ -68,7 +68,8 @@ def test_tiktok_config_defaults():
     assert config.include_background_music is False
     assert "#redditstories" in config.hashtags
     assert "#restockasmrcompilation" not in config.hashtags
-    assert config.tts_rate == "+13%"
+    assert config.tts_rate == "+24%"
+    assert config.tiktok_handle == "1jevan1"
 
 
 def test_parse_cookie_data_domain_and_samesite_normalization():
