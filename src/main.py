@@ -315,7 +315,7 @@ def run_pipeline(
             generate_reddit_card(
                 title=story.title,
                 subreddit=story.subreddit or f"r/{matched_cat}",
-                part_num=1,
+                part_num=0,
                 category=matched_cat,
                 output_path=card_path,
                 tiktok_handle=config.tiktok_handle,

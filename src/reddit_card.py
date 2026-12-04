@@ -486,14 +486,21 @@ def generate_reddit_card(
     avatar_cy = cur_y + avatar_r
     _draw_snoo_avatar(draw, avatar_cx, avatar_cy, avatar_r)
 
-    # Top-right PART badge pill (filled for maximum pop)
-    badge_label = f"PART {part_num}" if part_num == 1 else "PART 2"
+    # Top-right badge pill (filled for maximum pop)
+    if part_num == 1:
+        badge_label = "PART 1"
+        b_fill = reddit_orange
+    elif part_num >= 2:
+        badge_label = f"PART {part_num}"
+        b_fill = part2_blue
+    else:
+        badge_label = "FULL STORY"
+        b_fill = reddit_orange
     b_tw, b_th = _text_size(part_font, badge_label)
     b_w = b_tw + 32 * S
     b_h = 42 * S
     b_x = card_x + card_w - pad_x - b_w
     b_y = cur_y + 4 * S
-    b_fill = reddit_orange if part_num == 1 else part2_blue
     draw.rounded_rectangle(
         [b_x, b_y, b_x + b_w, b_y + b_h],
         radius=21 * S,

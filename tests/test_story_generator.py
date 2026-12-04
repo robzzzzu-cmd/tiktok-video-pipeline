@@ -99,6 +99,8 @@ def test_clean_story_title():
     assert "Finding out my DNA" in clean_story_title("AITA for finding out my DNA?", category="confession")
     # Repairs UTF-8 mojibake quotes/apostrophes
     assert clean_story_title("Attraction doesn\u00e2\u20ac\u2122t make sense", category="love") == "Attraction doesn't make sense"
+    # Does not corrupt lowercase 'so' into 'significant other'
+    assert clean_story_title("He called the cops, so I ordered a survey", category="revenge") == "He called the cops, so I ordered a survey"
 
 
 def test_fetch_from_huggingface_reddit():

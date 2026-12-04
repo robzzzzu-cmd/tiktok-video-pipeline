@@ -110,16 +110,20 @@ def clean_text_for_narration(text: str, category: str = "auto") -> str:
     # Remove 'Edit:', 'Update:', and 'TL;DR' trailing notes
     text = re.split(r"\n+\s*(?:EDIT|Edit|UPDATE|Update|TL;?DR)\b.*", text, flags=re.IGNORECASE)[0]
 
+    # Acronyms that collide with common lowercase English words must be matched case-sensitively
+    case_sensitive_acronyms = {r"\bSO\b", r"\bNAH\b", r"\bTIL\b", r"\bOP\b", r"\bDH\b", r"\bDW\b"}
+
     # Expand common Reddit acronyms
     for pattern, replacement in ACRONYM_MAP.items():
+        flags = 0 if pattern in case_sensitive_acronyms else re.IGNORECASE
         if category in ("love", "inheritance", "entitled", "revenge", "confession") and pattern in (r"\bAITA\b", r"\bWIBTA\b"):
-            text = re.sub(pattern, "in the wrong", text, flags=re.IGNORECASE)
+            text = re.sub(pattern, "in the wrong", text, flags=flags)
         elif category in ("love", "inheritance", "entitled", "revenge", "confession") and pattern == r"\bNTA\b":
-            text = re.sub(pattern, "in the right", text, flags=re.IGNORECASE)
+            text = re.sub(pattern, "in the right", text, flags=flags)
         elif category in ("love", "inheritance", "entitled", "revenge", "confession") and pattern in (r"\bYTA\b", r"\bESH\b"):
-            text = re.sub(pattern, "in the wrong", text, flags=re.IGNORECASE)
+            text = re.sub(pattern, "in the wrong", text, flags=flags)
         else:
-            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+            text = re.sub(pattern, replacement, text, flags=flags)
 
     # Remove trailing forum boilerplate endings so the video concludes on the dramatic punchline
     text = re.sub(
