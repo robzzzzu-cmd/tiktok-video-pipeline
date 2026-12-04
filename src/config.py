@@ -136,10 +136,13 @@ class PipelineConfig(BaseModel):
 
     # Story & Voice Settings
     video_length: str = Field(
-        default_factory=lambda: os.getenv("VIDEO_LENGTH", "multipart")  # 'multipart' (Part 1 & Part 2 >=2m each), 'short' (~60-80s), or 'full' (~3.5m)
+        default_factory=lambda: os.getenv("VIDEO_LENGTH", "multipart")  # 'multipart' (Part 1 & Part 2 >=1.5m each), 'short' (~70-85s), or 'full' (~2-2.5m)
     )
     min_part_words: int = Field(
-        default_factory=lambda: int(os.getenv("MIN_PART_WORDS", "440"))  # Part 1 target word floor (>=120s @ 200-215 WPM)
+        default_factory=lambda: int(os.getenv("MIN_PART_WORDS", "420"))  # Part 1 target word floor (>=100s @ ~240 WPM / +24% rate)
+    )
+    tiktok_handle: str = Field(
+        default_factory=lambda: os.getenv("TIKTOK_HANDLE", "1jevan1")
     )
     story_source: str = Field(
         default_factory=lambda: os.getenv("STORY_SOURCE", "auto")  # 'auto', 'reddit', 'gemini'
@@ -176,8 +179,8 @@ class PipelineConfig(BaseModel):
         default_factory=lambda: int(
             os.getenv(
                 "TARGET_WORDS_MIN",
-                "750" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
-                else ("180" if os.getenv("VIDEO_LENGTH") == "short" else "450")
+                "800" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
+                else ("275" if os.getenv("VIDEO_LENGTH") == "short" else "500")
             )
         )
     )
@@ -185,8 +188,8 @@ class PipelineConfig(BaseModel):
         default_factory=lambda: int(
             os.getenv(
                 "TARGET_WORDS_MAX",
-                "950" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
-                else ("240" if os.getenv("VIDEO_LENGTH") == "short" else "520")
+                "1050" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
+                else ("340" if os.getenv("VIDEO_LENGTH") == "short" else "600")
             )
         )
     )
@@ -197,7 +200,7 @@ class PipelineConfig(BaseModel):
     voice_female_primary: str = "en-US-JennyNeural"
     voice_female_fallback: str = "en-US-AriaNeural"
     tts_rate: str = Field(
-        default_factory=lambda: os.getenv("TTS_RATE", "+13%")
+        default_factory=lambda: os.getenv("TTS_RATE", "+24%")
     )
 
     # Subtitle Styles (ASS)

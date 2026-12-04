@@ -23,13 +23,19 @@ def test_generate_reddit_card_part1(tmp_path: Path):
         part_num=1,
         category="aitah",
         output_path=out,
+        tiktok_handle="1jevan1",
     )
     assert res.exists()
-    assert res.stat().st_size > 5000  # Non-empty PNG
+    assert res.stat().st_size > 15000  # High-res 2x supersampled PNG with badges & Snoo
 
     with Image.open(res) as img:
         assert img.size == (1080, 1920)
         assert img.mode == "RGBA"
+        # Card should occupy the center-upper focal region with non-transparent pixels
+        bbox = img.getbbox()
+        assert bbox is not None
+        card_width = bbox[2] - bbox[0]
+        assert card_width >= 960
 
 
 def test_generate_reddit_card_part2(tmp_path: Path):
@@ -40,6 +46,7 @@ def test_generate_reddit_card_part2(tmp_path: Path):
         part_num=2,
         category="confession",
         output_path=out,
+        tiktok_handle="1jevan1",
     )
     assert res.exists()
     with Image.open(res) as img:

@@ -61,10 +61,39 @@ ACRONYM_MAP = {
 }
 
 
+def _fix_mojibake(text: str) -> str:
+    """Repairs common UTF-8-as-Latin1 mojibake artifacts from scraped Reddit datasets."""
+    replacements = {
+        "\u00e2\u20ac\u2122": "'",   # â€™ -> '
+        "\u00e2\u20ac\u02dc": "'",   # â€˜ -> '
+        "\u00e2\u20ac\u0153": '"',   # â€œ -> "
+        "\u00e2\u20ac\u009d": '"',   # â€ -> "
+        "\u00e2\u20ac\u201d": " - ", # â€” -> -
+        "\u00e2\u20ac\u201c": " - ", # â€“ -> -
+        "\u00e2\u20ac\u00a6": "...", # â€¦ -> ...
+        "\u00c2\u00a0": " ",         # Â  -> space
+        "\u2019": "'",
+        "\u2018": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2014": " - ",
+        "\u2013": " - ",
+        "\u2026": "...",
+    }
+    for bad, good in replacements.items():
+        if bad in text:
+            text = text.replace(bad, good)
+    # Also handle raw multi-byte latin1 artifacts like â€™ if still present
+    text = text.replace("â€™", "'").replace("â€˜", "'").replace("â€œ", '"').replace("â€\x9d", '"').replace("â€”", " - ").replace("â€“", " - ").replace("â€¦", "...")
+    return text
+
+
 def clean_text_for_narration(text: str, category: str = "auto") -> str:
     """Cleans raw story text for seamless, natural speech synthesis."""
     if not text:
         return ""
+
+    text = _fix_mojibake(text)
 
     # Remove markdown links [text](url) -> text
     text = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
@@ -534,7 +563,7 @@ def fetch_from_huggingface_reddit(category: str = "auto") -> Optional[Story]:
         dataset_targets.append(("SocialGrep/one-million-reddit-confessions", 1000000, "selftext", "title"))
 
     for ds_name, total_entries, text_field, title_field in dataset_targets:
-        for _ in range(4):
+        for _ in range(6):
             random_offset = random.randint(100, max(150, total_entries - 120))
             url = (
                 f"https://datasets-server.huggingface.co/rows?"

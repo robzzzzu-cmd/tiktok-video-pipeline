@@ -39,6 +39,31 @@ def test_normalize_video_url():
     assert normalize_video_url(normal_url) == normal_url
 
 
+def test_resolve_huggingface_video_url_auto_discovers_on_404(monkeypatch):
+    from src.video_composer import resolve_huggingface_video_url
+
+    class FakeResp:
+        def __init__(self, status_code, json_data=None):
+            self.status_code = status_code
+            self._json = json_data or []
+
+        def json(self):
+            return self._json
+
+    monkeypatch.setattr("src.video_composer.requests.head", lambda *a, **k: FakeResp(404))
+    monkeypatch.setattr(
+        "src.video_composer.requests.get",
+        lambda *a, **k: FakeResp(
+            200,
+            [{"type": "file", "path": "ASMR Cooking [abc].mp4"}],
+        ),
+    )
+
+    old_url = "https://huggingface.co/datasets/Robzu/video-assets/resolve/main/old.mp4"
+    resolved = resolve_huggingface_video_url(old_url)
+    assert resolved == "https://huggingface.co/datasets/Robzu/video-assets/resolve/main/ASMR%20Cooking%20%5Babc%5D.mp4"
+
+
 def test_download_background_music_cached(tmp_path):
     from src.video_composer import download_background_music
     cached = tmp_path / "cached_music.mp3"

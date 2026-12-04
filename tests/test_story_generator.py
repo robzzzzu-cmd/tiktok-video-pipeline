@@ -97,6 +97,8 @@ def test_clean_story_title():
     assert "My sister sold" in clean_story_title("AITA for my sister sold our house?", category="inheritance")
     assert "Reporting my boss" in clean_story_title("AITA for reporting my boss?", category="revenge")
     assert "Finding out my DNA" in clean_story_title("AITA for finding out my DNA?", category="confession")
+    # Repairs UTF-8 mojibake quotes/apostrophes
+    assert clean_story_title("Attraction doesn\u00e2\u20ac\u2122t make sense", category="love") == "Attraction doesn't make sense"
 
 
 def test_fetch_from_huggingface_reddit():

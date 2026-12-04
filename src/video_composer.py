@@ -6,11 +6,15 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
+
+import requests
 
 from src.config import config
 
@@ -54,6 +58,63 @@ def normalize_video_url(url: str) -> str:
     if "huggingface.co" in clean_url and "/blob/" in clean_url:
         clean_url = clean_url.replace("/blob/", "/resolve/")
     return clean_url
+
+
+def resolve_huggingface_video_url(url: str) -> str:
+    """Validates a Hugging Face dataset video URL and auto-discovers updated video files if renamed/replaced.
+
+    If the configured URL returns HTTP 404 (e.g., user uploaded a newer higher-quality video
+    to the same Hugging Face dataset repo), queries the Hugging Face tree API to locate active
+    video assets (.mp4/.mkv/.mov/.webm) in that dataset and returns a properly encoded resolve URL.
+    """
+    stream_url = normalize_video_url(url)
+    hf_match = re.match(
+        r"^https?://huggingface\.co/datasets/([^/]+/[^/]+)(?:/(?:resolve|blob)/([^/]+)/(.+))?/?$",
+        stream_url,
+    )
+    if not hf_match:
+        return stream_url
+
+    repo_id = hf_match.group(1)
+    branch = hf_match.group(2) or "main"
+    file_part = hf_match.group(3)
+
+    # If a specific file URL was provided, check if it is still reachable
+    if file_part:
+        try:
+            head_resp = requests.head(stream_url, allow_redirects=False, timeout=10)
+            if head_resp.status_code in (200, 301, 302, 307, 308):
+                return stream_url
+            logger.warning(
+                "Configured Hugging Face video URL returned HTTP %d; auto-discovering active video in dataset '%s'...",
+                head_resp.status_code,
+                repo_id,
+            )
+        except Exception as e:
+            logger.warning("HEAD check failed for Hugging Face URL (%s); trying dataset tree discovery...", e)
+
+    # Auto-discover video files from the dataset repository tree
+    api_url = f"https://huggingface.co/api/datasets/{repo_id}/tree/{branch}"
+    try:
+        resp = requests.get(api_url, timeout=12)
+        if resp.status_code == 200:
+            entries = resp.json()
+            video_exts = (".mp4", ".mkv", ".mov", ".webm")
+            video_files = [
+                item["path"]
+                for item in entries
+                if item.get("type") == "file" and str(item.get("path", "")).lower().endswith(video_exts)
+            ]
+            if video_files:
+                chosen_path = random.choice(video_files)
+                encoded_path = quote(chosen_path, safe="/")
+                resolved = f"https://huggingface.co/datasets/{repo_id}/resolve/{branch}/{encoded_path}"
+                logger.info("Auto-discovered Hugging Face dataset video: %s", chosen_path)
+                return resolved
+    except Exception as e:
+        logger.warning("Failed to query Hugging Face dataset tree '%s': %s", repo_id, e)
+
+    return stream_url
 
 
 def probe_video_duration(url_or_path: str) -> Optional[float]:
@@ -102,7 +163,7 @@ def extract_random_clip_from_url(
 
     Uses fast remote HTTP range seeking with ffmpeg, falling back to yt-dlp download sections.
     """
-    stream_url = normalize_video_url(url)
+    stream_url = resolve_huggingface_video_url(url)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # 1. Probe total duration or fallback to configured total seconds
@@ -135,16 +196,15 @@ def extract_random_clip_from_url(
             "-ss", str(start_sec),
             "-i", stream_url,
             "-t", str(clip_duration),
+            "-an",
             "-c:v", "libx264",
             "-preset", "ultrafast",
-            "-crf", "22",
-            "-c:a", "aac",
-            "-b:a", "128k",
+            "-crf", "18",
             "-avoid_negative_ts", "make_zero",
             str(temp_clip),
         ]
         try:
-            res = subprocess.run(cmd_ffmpeg, capture_output=True, text=True, timeout=90)
+            res = subprocess.run(cmd_ffmpeg, capture_output=True, text=True, timeout=150)
             if res.returncode == 0 and temp_clip.exists() and temp_clip.stat().st_size > 51200:
                 if output_path.exists():
                     output_path.unlink()
@@ -603,9 +663,9 @@ def render_final_video(
         "-profile:v", "high",
         "-level", "4.2",
         "-preset", "veryfast",
-        "-crf", "24",
-        "-maxrate", "3000k",
-        "-bufsize", "6000k",
+        "-crf", "19",
+        "-maxrate", "6500k",
+        "-bufsize", "13000k",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-ar", "44100",

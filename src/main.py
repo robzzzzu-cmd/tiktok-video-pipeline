@@ -54,14 +54,14 @@ def run_pipeline(
         config.video_length = length
         if length in ("multipart", "multi_part", "two_part", "twopart"):
             config.video_length = "multipart"
-            config.target_words_min = 750
-            config.target_words_max = 950
+            config.target_words_min = 800
+            config.target_words_max = 1050
         elif length == "short":
-            config.target_words_min = 180
-            config.target_words_max = 240
+            config.target_words_min = 275
+            config.target_words_max = 340
         elif length == "full":
-            config.target_words_min = 450
-            config.target_words_max = 520
+            config.target_words_min = 500
+            config.target_words_max = 600
     if include_bg_music is not None:
         config.include_background_music = include_bg_music
     if fail_on_upload_error:
@@ -119,8 +119,17 @@ def run_pipeline(
         else:
             logger.info("Background music mixing is disabled (clean voiceover ready for native TikTok trending sound).")
 
-        if config.video_length == "multipart":
-            logger.info("Multi-part mode enabled: splitting story into Part 1 and Part 2 (>=2 mins each)...")
+        use_multipart = config.video_length == "multipart"
+        if use_multipart and story.word_count < 540:
+            logger.warning(
+                "Story has %d words (< 540 needed for two >=1-minute parts at %s speed). Rendering as a single >=1-minute video.",
+                story.word_count,
+                config.tts_rate,
+            )
+            use_multipart = False
+
+        if use_multipart:
+            logger.info("Multi-part mode enabled: splitting story into Part 1 and Part 2 (>=1.5 mins each)...")
             part1_narration, part2_narration = split_story_into_two_parts(
                 title=story.title,
                 body=story.body,
@@ -161,7 +170,7 @@ def run_pipeline(
                     card_dur = tts_result.word_timings[intro_words - 1].end if (tts_result.word_timings and len(tts_result.word_timings) >= intro_words) else 3.2
                 card_dur = max(2.5, min(5.5, float(card_dur)))
 
-                logger.info("[Part %d - Step 2.5/5] Generating Dark-Mode Reddit Card hook graphic...", p_num)
+                logger.info("[Part %d - Step 2.5/5] Generating high-visibility Reddit Card hook graphic...", p_num)
                 card_path = temp_run_dir / f"reddit_card_{timestamp_str}_part{p_num}.png"
                 generate_reddit_card(
                     title=story.title,
@@ -169,6 +178,7 @@ def run_pipeline(
                     part_num=p_num,
                     category=matched_cat,
                     output_path=card_path,
+                    tiktok_handle=config.tiktok_handle,
                 )
 
                 logger.info("[Part %d - Step 3/5] Generating TikTok subtitles (synchronized after Reddit Card fade)...", p_num)
@@ -300,7 +310,7 @@ def run_pipeline(
             card_dur = tts_result.word_timings[title_words - 1].end if (tts_result.word_timings and len(tts_result.word_timings) >= title_words) else 3.6
             card_dur = max(2.5, min(5.5, float(card_dur)))
 
-            logger.info("[Step 2.5/5] Generating Dark-Mode Reddit Card hook graphic...")
+            logger.info("[Step 2.5/5] Generating high-visibility Reddit Card hook graphic...")
             card_path = temp_run_dir / f"reddit_card_{timestamp_str}.png"
             generate_reddit_card(
                 title=story.title,
@@ -308,6 +318,7 @@ def run_pipeline(
                 part_num=1,
                 category=matched_cat,
                 output_path=card_path,
+                tiktok_handle=config.tiktok_handle,
             )
 
             logger.info("[Step 3/5] Generating TikTok animated word-highlight subtitles...")
