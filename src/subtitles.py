@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from src.config import config
 from src.tts_engine import WordTiming
@@ -112,15 +112,26 @@ def generate_ass_subtitles(
     category_tag: Optional[str] = None,
     skip_until_seconds: float = 0.0,
     show_header_badge: bool = True,
+    play_res_x: Optional[int] = None,
+    play_res_y: Optional[int] = None,
+    max_words_per_chunk: int = 3,
+    max_chars_per_chunk: int = 20,
 ) -> Path:
     """Generates an Advanced SubStation Alpha (.ass) subtitle file with word-by-word highlights.
 
     Subtitles are centered directly in the middle of the screen (Alignment 5) for high-engagement viewing.
+    Supports both 9:16 vertical (1080x1920) and 16:9 widescreen (1920x1080) layouts.
     Optionally renders an eye-catching viral hook header badge for the opening seconds, or delays subtitle
     appearance until a Reddit Card hook graphic fades out.
     """
     output_ass_path.parent.mkdir(parents=True, exist_ok=True)
-    chunks = build_chunks(word_timings, max_words=3, max_chars=20)
+    res_x = play_res_x or config.video_width
+    res_y = play_res_y or config.video_height
+    chunks = build_chunks(
+        word_timings,
+        max_words=max_words_per_chunk,
+        max_chars=max_chars_per_chunk,
+    )
 
     header = f"""[Script Info]
 Title: TikTok Viral Subtitles
@@ -128,8 +139,8 @@ ScriptType: v4.00+
 WrapStyle: 0
 ScaledBorderAndShadow: yes
 YCbCr Matrix: TV.709
-PlayResX: {config.video_width}
-PlayResY: {config.video_height}
+PlayResX: {res_x}
+PlayResY: {res_y}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding

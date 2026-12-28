@@ -670,7 +670,7 @@ def generate_with_gemini(
             format_instruction = "NARRATIVE FORMAT: DO NOT use 'Am I the asshole?' or AITA format. Make it a gripping personal drama storytime."
 
         cliffhanger_rule = (
-            "   - At around word 440-480, introduce a dramatic cliffhanger or shocking turning point that divides the narrative into two gripping halves.\n"
+            f"   - At around word {config.min_part_words}-{config.min_part_words + 45}, introduce a dramatic cliffhanger or shocking turning point that divides the narrative into two gripping halves.\n"
             "   - The second half builds to an explosive climax with satisfying karma, truth, or justice."
             if config.video_length in ("multipart", "multi_part", "two_part", "twopart")
             else "   - Satisfying conclusion or punchline."

@@ -81,6 +81,19 @@ on:
         required: false
         default: false
         type: boolean
+      skip_youtube:
+        description: 'Skip YouTube Shorts upload and 30-minute compilation check'
+        required: false
+        default: false
+        type: boolean
+      force_compilation:
+        description: 'Force building & uploading a 16:9 YouTube compilation from queued Shorts now'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
 
 concurrency:
   group: tiktok-pipeline-production
@@ -89,7 +102,7 @@ concurrency:
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Repository
@@ -138,6 +151,11 @@ jobs:
           TIKTOK_PROXY_USERNAME: ${{ secrets.TIKTOK_PROXY_USERNAME || secrets.PROXY_USERNAME }}
           TIKTOK_PROXY_PASSWORD: ${{ secrets.TIKTOK_PROXY_PASSWORD || secrets.PROXY_PASSWORD }}
           YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ secrets.YOUTUBE_PRIVACY_STATUS || 'public' }}
+          YT_COMPILATION_MIN_SECONDS: ${{ secrets.YT_COMPILATION_MIN_SECONDS || '1800' }}
           BACKGROUND_VIDEO_FALLBACK_URL: ${{ secrets.BACKGROUND_VIDEO_FALLBACK_URL }}
           BACKGROUND_MUSIC_URL: ${{ secrets.BACKGROUND_MUSIC_URL || 'https://www.tiktok.com/music/son-original-7306937893019274016' }}
         run: |
@@ -162,8 +180,27 @@ jobs:
             FLAGS="$FLAGS --skip-upload"
           fi
 
+          if [ "${{ inputs.skip_youtube }}" = "true" ]; then
+            FLAGS="$FLAGS --skip-youtube"
+          fi
+
+          if [ "${{ inputs.force_compilation }}" = "true" ]; then
+            FLAGS="$FLAGS --force-compilation"
+          fi
+
           echo "Executing: python -m src.main $FLAGS"
           python -m src.main $FLAGS
+
+      - name: Persist YouTube Compilation Catalog
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain data/youtube_catalog.json 2>/dev/null)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/youtube_catalog.json
+            git commit -m "chore(yt): update YouTube Shorts compilation catalog [skip ci]"
+            git push || echo "::warning::Could not push youtube_catalog.json (non-fatal)"
+          fi
 
       - name: Extract Visual Preview Frames
         if: always()
@@ -183,6 +220,8 @@ jobs:
             output/*.mp4
             output/*.json
             output/*.png
+            output/*.jpg
+            data/youtube_catalog.json
             temp/playwright_debug/*.png
             temp/**/playwright_debug/*.png
           retention-days: 14

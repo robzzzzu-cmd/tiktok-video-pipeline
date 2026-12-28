@@ -16,13 +16,26 @@ from src.config import config
 from src.story_generator import get_story, split_story_into_two_parts
 from src.tts_engine import generate_voiceover
 from src.subtitles import generate_ass_subtitles
-from src.reddit_card import generate_reddit_card
+from src.reddit_card import generate_reddit_card, generate_tiktok_profile_cover
 from src.video_composer import (
     download_background_clip,
     download_background_music,
+    extract_video_frame,
+    probe_video_duration,
     render_final_video,
 )
 from src.tiktok_uploader import publish_to_tiktok
+from src.youtube_uploader import (
+    build_youtube_short_metadata,
+    upload_to_youtube,
+)
+from src.youtube_compilation import (
+    build_and_publish_compilation,
+    get_uncompiled_duration,
+    get_uncompiled_shorts,
+    load_catalog,
+    record_uploaded_short,
+)
 
 # Setup structured logging
 logging.basicConfig(
@@ -31,6 +44,165 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("tiktok_pipeline")
+
+
+def _run_youtube_short_and_compilation(
+    story,
+    timestamp_str: str,
+    matched_cat: str,
+    highlight_color: str,
+    category_label: str,
+    bg_style: str,
+    temp_run_dir: Path,
+    bg_music_path: Optional[Path] = None,
+    reusable_short_video: Optional[Path] = None,
+    reusable_duration: Optional[float] = None,
+    dry_run: bool = False,
+    skip_upload: bool = False,
+    force_compilation: bool = False,
+    yt_compilation_min_seconds: Optional[int] = None,
+) -> dict:
+    """Renders & uploads the full unsplit story as a <=3-minute YouTube Short,
+    tracks it in the persistent catalog, and triggers the 30+ min 16:9 compilation when ready.
+    """
+    yt_short_path = config.output_dir / f"youtube_short_{timestamp_str}.mp4"
+    max_short_sec = config.youtube_short_max_seconds
+
+    if (
+        reusable_short_video
+        and reusable_short_video.exists()
+        and reusable_duration is not None
+        and reusable_duration <= max_short_sec
+    ):
+        shutil.copy2(reusable_short_video, yt_short_path)
+        short_duration = float(reusable_duration)
+        logger.info("Reused rendered full-story video for YouTube Short (%.1fs): %s", short_duration, yt_short_path)
+    else:
+        logger.info("=========================================================")
+        logger.info("Rendering Full-Length YouTube Short (<= %.0fs)...", max_short_sec)
+        logger.info("=========================================================")
+        full_narration = story.full_narration_text()
+        yt_tts = generate_voiceover(
+            text=full_narration,
+            gender=story.narrator_gender,
+            output_dir=temp_run_dir,
+            filename_prefix=f"yt_short_voiceover_{timestamp_str}",
+        )
+        title_words = len(story.title.split())
+        yt_card_dur = (
+            yt_tts.word_timings[title_words - 1].end
+            if (yt_tts.word_timings and len(yt_tts.word_timings) >= title_words)
+            else 3.6
+        )
+        yt_card_dur = max(2.5, min(5.5, float(yt_card_dur)))
+
+        yt_card_path = temp_run_dir / f"yt_short_card_{timestamp_str}.png"
+        generate_reddit_card(
+            title=story.title,
+            subreddit=story.subreddit or f"r/{matched_cat}",
+            part_num=0,
+            category=matched_cat,
+            output_path=yt_card_path,
+            tiktok_handle=config.tiktok_handle,
+        )
+
+        yt_ass_path = temp_run_dir / f"yt_short_captions_{timestamp_str}.ass"
+        generate_ass_subtitles(
+            word_timings=yt_tts.word_timings,
+            output_ass_path=yt_ass_path,
+            highlight_color=highlight_color,
+            story_title=story.title,
+            category_tag=category_label,
+            skip_until_seconds=yt_card_dur,
+            show_header_badge=False,
+        )
+
+        yt_raw_bg = temp_run_dir / f"yt_short_bg_{timestamp_str}.mp4"
+        download_background_clip(
+            target_duration=yt_tts.duration_seconds,
+            output_path=yt_raw_bg,
+            bg_style=bg_style,
+        )
+
+        render_final_video(
+            background_video=yt_raw_bg,
+            voiceover_audio=yt_tts.audio_path,
+            subtitles_ass=yt_ass_path,
+            output_video=yt_short_path,
+            duration=yt_tts.duration_seconds,
+            background_music=bg_music_path,
+            reddit_card_image=yt_card_path,
+            reddit_card_duration=yt_card_dur,
+            max_duration_seconds=max_short_sec,
+        )
+        short_duration = probe_video_duration(str(yt_short_path)) or min(yt_tts.duration_seconds, max_short_sec)
+        logger.info("YouTube Short rendered successfully (%.1fs): %s", short_duration, yt_short_path)
+
+    yt_meta = build_youtube_short_metadata(
+        title=story.title,
+        category=matched_cat,
+        subreddit=story.subreddit,
+    )
+
+    yt_upload_res = {"status": "skipped"}
+    if not skip_upload:
+        logger.info("Uploading full-length Short to YouTube: '%s'...", yt_meta["title"])
+        yt_upload_res = upload_to_youtube(
+            video_path=yt_short_path,
+            title=yt_meta["title"],
+            description=yt_meta["description"],
+            tags=yt_meta["tags"],
+            category_id=yt_meta["category_id"],
+            is_short=True,
+            story_category=matched_cat,
+            dry_run=dry_run,
+        )
+        logger.info("YouTube Short upload result: %s", yt_upload_res)
+
+    # Record in persistent catalog whenever uploaded to YouTube
+    if yt_upload_res.get("status") == "success":
+        record_uploaded_short(
+            story_id=timestamp_str,
+            title=story.title,
+            body=story.body,
+            category=matched_cat,
+            subreddit=story.subreddit,
+            narrator_gender=story.narrator_gender,
+            duration_seconds=short_duration,
+            youtube_video_id=yt_upload_res.get("video_id"),
+            youtube_url=yt_upload_res.get("video_url"),
+        )
+
+    # Check if >=30 minutes of uploaded Shorts have accumulated for a 16:9 compilation
+    compilation_res = build_and_publish_compilation(
+        temp_dir=temp_run_dir,
+        bg_style=bg_style,
+        background_music=bg_music_path,
+        min_seconds=yt_compilation_min_seconds,
+        force=force_compilation,
+        dry_run=dry_run,
+        skip_upload=skip_upload,
+    )
+
+    catalog_snapshot = load_catalog()
+    uncompiled_secs = get_uncompiled_duration(catalog_snapshot)
+    uncompiled_count = len(get_uncompiled_shorts(catalog_snapshot))
+    threshold_secs = yt_compilation_min_seconds if yt_compilation_min_seconds is not None else config.yt_compilation_min_seconds
+
+    return {
+        "short": {
+            "title": yt_meta["title"],
+            "video_path": str(yt_short_path),
+            "duration_seconds": round(short_duration, 2),
+            "upload": yt_upload_res,
+        },
+        "catalog_status": {
+            "uncompiled_shorts_count": uncompiled_count,
+            "uncompiled_minutes": round(uncompiled_secs / 60.0, 2),
+            "target_minutes": round(threshold_secs / 60.0, 2),
+        },
+        "compilation": compilation_res,
+    }
 
 
 def run_pipeline(
@@ -46,16 +218,23 @@ def run_pipeline(
     dry_run: bool = False,
     skip_upload: bool = False,
     keep_temp: bool = False,
+    enable_youtube: Optional[bool] = None,
+    youtube_only: bool = False,
+    upload_profile_cover: Optional[bool] = None,
+    auto_comment_poll: Optional[bool] = None,
+    force_compilation: bool = False,
+    yt_compilation_min_seconds: Optional[int] = None,
 ) -> Path:
-    """Runs the end-to-end video generation and auto-publishing workflow."""
+    """Runs the end-to-end video generation and auto-publishing workflow (TikTok + YouTube)."""
     if privacy:
         config.tiktok_privacy_level = "SELF_ONLY" if privacy.lower() in ("self_only", "self", "private", "draft") else "PUBLIC_TO_EVERYONE"
     if length:
         config.video_length = length
         if length in ("multipart", "multi_part", "two_part", "twopart"):
             config.video_length = "multipart"
-            config.target_words_min = 800
-            config.target_words_max = 1050
+            config.target_words_min = 600
+            config.target_words_max = 710
+            config.min_part_words = 300
         elif length == "short":
             config.target_words_min = 275
             config.target_words_max = 340
@@ -66,6 +245,14 @@ def run_pipeline(
         config.include_background_music = include_bg_music
     if fail_on_upload_error:
         config.fail_on_upload_error = True
+    if upload_profile_cover is not None:
+        config.tiktok_upload_profile_cover = upload_profile_cover
+    if auto_comment_poll is not None:
+        config.auto_comment_poll = auto_comment_poll
+
+    yt_active = config.youtube_enabled if enable_youtube is None else enable_youtube
+    if youtube_only:
+        yt_active = True
 
     timestamp_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     temp_run_dir = config.temp_dir / f"run_{timestamp_str}"
@@ -119,10 +306,10 @@ def run_pipeline(
         else:
             logger.info("Background music mixing is disabled (clean voiceover ready for native TikTok trending sound).")
 
-        use_multipart = config.video_length == "multipart"
-        if use_multipart and story.word_count < 540:
+        use_multipart = config.video_length == "multipart" and not youtube_only
+        if use_multipart and story.word_count < 500:
             logger.warning(
-                "Story has %d words (< 540 needed for two >=1-minute parts at %s speed). Rendering as a single >=1-minute video.",
+                "Story has %d words (< 500 needed for two >=1-minute parts at %s speed). Rendering as a single >=1-minute video.",
                 story.word_count,
                 config.tts_rate,
             )
@@ -216,19 +403,38 @@ def run_pipeline(
                 )
                 logger.info("Part %d video rendered successfully: %s", p_num, part_video_path)
 
+                # Generate profile-grid-only cover image with large PART 1 / PART 2 badge
+                # (keeps in-video aesthetic completely clean!)
+                cover_path = None
+                if config.tiktok_upload_profile_cover:
+                    opening_frame = temp_run_dir / f"opening_frame_{timestamp_str}_part{p_num}.png"
+                    extracted = extract_video_frame(part_video_path, opening_frame, timestamp_sec=0.4)
+                    cover_path = config.output_dir / f"tiktok_cover_{timestamp_str}_part{p_num}.png"
+                    generate_tiktok_profile_cover(
+                        title=story.title,
+                        part_num=p_num,
+                        subreddit=story.subreddit or f"r/{matched_cat}",
+                        category=matched_cat,
+                        output_path=cover_path,
+                        base_frame_path=opening_frame if extracted else None,
+                        tiktok_handle=config.tiktok_handle,
+                    )
+
                 rendered_parts.append({
                     "part_num": p_num,
                     "title": p_title,
                     "video_path": part_video_path,
+                    "cover_path": cover_path,
                     "duration": round(tts_result.duration_seconds, 2),
                     "tts_result": tts_result,
                 })
 
-            # Step 6: Multi-Part Publishing
+            # Step 6: Multi-Part Publishing (TikTok)
             published_parts_summary = []
             for idx, p_info in enumerate(rendered_parts):
                 p_num = p_info["part_num"]
                 p_video = p_info["video_path"]
+                p_cover = p_info.get("cover_path")
                 p_title = p_info["title"]
                 upload_res = {"status": "skipped"}
                 if not skip_upload:
@@ -240,6 +446,9 @@ def run_pipeline(
                         video_path=p_video,
                         title=p_title,
                         dry_run=dry_run,
+                        cover_path=p_cover,
+                        category=matched_cat,
+                        part_num=p_num,
                     )
                     logger.info("Part %d publish result: %s", p_num, upload_res)
                     has_creds = bool(config.tiktok_access_token or config.tiktok_session_id or config.tiktok_cookies)
@@ -254,10 +463,29 @@ def run_pipeline(
                     "part": p_num,
                     "title": p_title,
                     "video_path": str(p_video),
+                    "cover_path": str(p_cover) if p_cover else None,
                     "video_size_bytes": p_video.stat().st_size if p_video.exists() else 0,
                     "duration_seconds": p_info["duration"],
                     "upload": upload_res,
                 })
+
+            # Step 7: YouTube Full-Length Short + Automatic 30+ Min Compilation
+            youtube_summary = None
+            if yt_active:
+                youtube_summary = _run_youtube_short_and_compilation(
+                    story=story,
+                    timestamp_str=timestamp_str,
+                    matched_cat=matched_cat,
+                    highlight_color=highlight_color,
+                    category_label=category_label,
+                    bg_style=bg_style,
+                    temp_run_dir=temp_run_dir,
+                    bg_music_path=bg_music_path,
+                    dry_run=dry_run,
+                    skip_upload=skip_upload,
+                    force_compilation=force_compilation,
+                    yt_compilation_min_seconds=yt_compilation_min_seconds,
+                )
 
             overall_status = "completed"
             if not skip_upload and any(p["upload"].get("status") not in ("success", "simulated", "skipped") for p in published_parts_summary):
@@ -277,6 +505,7 @@ def run_pipeline(
                     "subreddit": story.subreddit,
                 },
                 "parts": published_parts_summary,
+                "youtube": youtube_summary,
             }
             with open(summary_path, "w", encoding="utf-8") as f_sum:
                 json.dump(summary, f_sum, indent=2)
@@ -356,12 +585,14 @@ def run_pipeline(
             logger.info("Final video successfully rendered: %s", final_video_path)
 
             upload_result = {"status": "skipped"}
-            if not skip_upload:
+            if not skip_upload and not youtube_only:
                 logger.info("Publishing generated video to TikTok...")
                 upload_result = publish_to_tiktok(
                     video_path=final_video_path,
                     title=story.title,
                     dry_run=dry_run,
+                    category=matched_cat,
+                    part_num=0,
                 )
                 logger.info("Publish result: %s", upload_result)
                 has_creds = bool(config.tiktok_access_token or config.tiktok_session_id or config.tiktok_cookies)
@@ -371,6 +602,26 @@ def run_pipeline(
                     print(f"::error title=TikTok Upload Failed::[{fail_reason}] {fail_msg}")
                     if config.fail_on_upload_error:
                         raise RuntimeError(f"TikTok upload failed ({fail_reason}): {fail_msg}")
+
+            # YouTube Full-Length Short + Automatic 30+ Min Compilation
+            youtube_summary = None
+            if yt_active:
+                youtube_summary = _run_youtube_short_and_compilation(
+                    story=story,
+                    timestamp_str=timestamp_str,
+                    matched_cat=matched_cat,
+                    highlight_color=highlight_color,
+                    category_label=category_label,
+                    bg_style=bg_style,
+                    temp_run_dir=temp_run_dir,
+                    bg_music_path=bg_music_path,
+                    reusable_short_video=final_video_path,
+                    reusable_duration=tts_result.duration_seconds,
+                    dry_run=dry_run,
+                    skip_upload=skip_upload,
+                    force_compilation=force_compilation,
+                    yt_compilation_min_seconds=yt_compilation_min_seconds,
+                )
 
             run_status = "completed" if upload_result.get("status") in ("success", "simulated", "skipped") else "upload_failed"
             summary = {
@@ -393,6 +644,7 @@ def run_pipeline(
                 "video_path": str(final_video_path),
                 "video_size_bytes": final_video_path.stat().st_size if final_video_path.exists() else 0,
                 "upload": upload_result,
+                "youtube": youtube_summary,
             }
             with open(summary_path, "w", encoding="utf-8") as f_sum:
                 json.dump(summary, f_sum, indent=2)
@@ -491,12 +743,68 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Upload an existing video file directly to TikTok without generating a new one.",
     )
+    parser.add_argument(
+        "--skip-youtube",
+        action="store_true",
+        help="Skip YouTube Shorts rendering/uploading and 30-min compilation checks.",
+    )
+    parser.add_argument(
+        "--youtube-only",
+        action="store_true",
+        help="Skip TikTok posting and run only the YouTube Short + compilation pipeline.",
+    )
+    parser.add_argument(
+        "--no-profile-cover",
+        action="store_true",
+        help="Disable profile-grid-only PART 1 / PART 2 cover image generation and upload.",
+    )
+    parser.add_argument(
+        "--no-comment-poll",
+        action="store_true",
+        help="Disable automatic comment poll posting after TikTok / YouTube uploads.",
+    )
+    parser.add_argument(
+        "--yt-compilation-minutes",
+        type=int,
+        default=None,
+        help="Minutes of uploaded YouTube Shorts required before auto-compiling a 16:9 YouTube video (default 30).",
+    )
+    parser.add_argument(
+        "--force-compilation",
+        action="store_true",
+        help="Force building & uploading a 16:9 YouTube compilation from currently queued Shorts regardless of duration.",
+    )
+    parser.add_argument(
+        "--compile-only",
+        action="store_true",
+        help="Skip generating a new story and only run the YouTube compilation check/builder.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     """CLI execution entrypoint."""
     args = parse_arguments()
+
+    if args.compile_only:
+        timestamp_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        temp_run_dir = config.temp_dir / f"compile_{timestamp_str}"
+        temp_run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            min_secs = args.yt_compilation_minutes * 60 if args.yt_compilation_minutes else None
+            res = build_and_publish_compilation(
+                temp_dir=temp_run_dir,
+                bg_style=args.bg_style,
+                min_seconds=min_secs,
+                force=args.force_compilation,
+                dry_run=args.dry_run,
+                skip_upload=args.skip_upload,
+            )
+            logger.info("Compile-only result: %s", res)
+        finally:
+            if not args.keep_temp and temp_run_dir.exists():
+                shutil.rmtree(temp_run_dir, ignore_errors=True)
+        sys.exit(0)
 
     if args.upload_only:
         video_path = Path(args.upload_only)
@@ -509,6 +817,7 @@ def main() -> None:
         sys.exit(0)
 
     try:
+        min_secs = args.yt_compilation_minutes * 60 if args.yt_compilation_minutes else None
         run_pipeline(
             source=args.source,
             gender=args.gender,
@@ -522,6 +831,12 @@ def main() -> None:
             dry_run=args.dry_run,
             skip_upload=args.skip_upload,
             keep_temp=args.keep_temp,
+            enable_youtube=not args.skip_youtube,
+            youtube_only=args.youtube_only,
+            upload_profile_cover=not args.no_profile_cover,
+            auto_comment_poll=not args.no_comment_poll,
+            force_compilation=args.force_compilation,
+            yt_compilation_min_seconds=min_secs,
         )
     except Exception as e:
         logger.exception("Pipeline failed with unhandled exception: %s", e)

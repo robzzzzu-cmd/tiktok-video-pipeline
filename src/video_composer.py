@@ -575,14 +575,18 @@ def render_final_video(
     background_music: Optional[Path] = None,
     reddit_card_image: Optional[Path] = None,
     reddit_card_duration: float = 3.6,
+    output_width: Optional[int] = None,
+    output_height: Optional[int] = None,
+    max_duration_seconds: Optional[float] = None,
 ) -> Path:
-    """Composites the final vertical TikTok video using ffmpeg.
+    """Composites a vertical 9:16 or widescreen 16:9 video using ffmpeg.
 
     Applies:
-    - 9:16 vertical crop & scale: 1080x1920, 30fps
-    - Optional authentic Dark-Mode Reddit Card graphic hook (fading out smoothly at title end)
+    - Target crop & scale (default 1080x1920, or custom e.g. 1920x1080 for YouTube compilations)
+    - Optional authentic Reddit Card graphic hook (fading out smoothly at title end)
     - Burn-in ASS dynamic subtitles centered in the middle of the screen
-    - Mixes TTS voiceover as primary audio + quiet background music ducked at -26dB
+    - Optional gentle speed-fit if max_duration_seconds is set (guarantees YouTube Shorts <= 180s)
+    - Mixes TTS voiceover as primary audio + optional quiet background music
     - Completely removes all sounds from the background video
     - Exports optimized fast-start H.264 MP4
     """
@@ -592,6 +596,9 @@ def render_final_video(
     output_video.parent.mkdir(parents=True, exist_ok=True)
     if output_video.exists():
         output_video.unlink()
+
+    target_w = output_width or config.video_width
+    target_h = output_height or config.video_height
 
     # Prepare escaped subtitle and font paths
     escaped_subtitles = escape_ffmpeg_filter_path(subtitles_ass)
@@ -617,12 +624,38 @@ def render_final_video(
         input_args.extend(["-stream_loop", "-1", "-i", str(background_music)])
         next_idx += 1
 
-    # Base background scaling and cropping to vertical 1080x1920
+    # Compute optional gentle speed-up factor so YouTube Shorts never exceed 180s
+    speed_factor = 1.0
+    final_duration = float(duration)
+    if max_duration_seconds and duration > max_duration_seconds:
+        needed_speed = duration / max_duration_seconds
+        if needed_speed <= 1.25:
+            speed_factor = needed_speed
+            final_duration = max_duration_seconds
+            logger.info(
+                "Applying gentle %.2fx speed-fit (%.1fs -> %.1fs) to stay within %.1fs Shorts limit.",
+                speed_factor,
+                duration,
+                final_duration,
+                max_duration_seconds,
+            )
+        else:
+            # Cap tempo at 1.25x to keep voice natural and trim cleanly at max_duration_seconds
+            speed_factor = 1.25
+            final_duration = max_duration_seconds
+            logger.warning(
+                "Audio duration (%.1fs) significantly exceeds %.1fs limit; applying 1.25x tempo and capping at %.1fs.",
+                duration,
+                max_duration_seconds,
+                max_duration_seconds,
+            )
+
+    # Base background scaling and cropping to target resolution
     base_bg = (
-        f"[0:v]scale={config.video_width}:{config.video_height}:"
+        f"[0:v]scale={target_w}:{target_h}:"
         f"force_original_aspect_ratio=increase,"
-        f"crop={config.video_width}:{config.video_height}:"
-        f"(in_w-{config.video_width})/2:(in_h-{config.video_height})/2,"
+        f"crop={target_w}:{target_h}:"
+        f"(in_w-{target_w})/2:(in_h-{target_h})/2,"
         f"fps={config.video_fps}"
     )
 
@@ -635,21 +668,31 @@ def render_final_video(
             f"{base_bg}[bg];"
             f"[{card_idx}:v]format=rgba,fade=t=out:st={fade_st:.2f}:d={fade_d:.2f}:alpha=1[card_faded];"
             f"[bg][card_faded]overlay=0:0:enable='between(t,0,{card_dur:.2f})'[v_card];"
-            f"[v_card]subtitles='{escaped_subtitles}':fontsdir='{escaped_fontsdir}'[v]"
+            f"[v_card]subtitles='{escaped_subtitles}':fontsdir='{escaped_fontsdir}'[v_pre]"
         )
     else:
         video_filter = (
             f"{base_bg}[bg];"
-            f"[bg]subtitles='{escaped_subtitles}':fontsdir='{escaped_fontsdir}'[v]"
+            f"[bg]subtitles='{escaped_subtitles}':fontsdir='{escaped_fontsdir}'[v_pre]"
         )
+
+    if speed_factor > 1.001:
+        video_filter = f"{video_filter};[v_pre]setpts=PTS/{speed_factor:.5f}[v]"
+    else:
+        video_filter = video_filter.replace("[v_pre]", "[v]")
 
     # Audio filter chain
     if music_idx is not None:
+        voice_chain = f"[1:a]atempo={speed_factor:.5f},volume=1.0[voice]" if speed_factor > 1.001 else "[1:a]volume=1.0[voice]"
         audio_filter = (
             f"[{music_idx}:a]volume={config.bg_music_volume_db}[bg_music];"
-            f"[1:a]volume=1.0[voice];"
+            f"{voice_chain};"
             f"[voice][bg_music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a]"
         )
+        filter_complex = f"{video_filter};{audio_filter}"
+        map_args = ["-map", "[v]", "-map", "[a]"]
+    elif speed_factor > 1.001:
+        audio_filter = f"[1:a]atempo={speed_factor:.5f}[a]"
         filter_complex = f"{video_filter};{audio_filter}"
         map_args = ["-map", "[v]", "-map", "[a]"]
     else:
@@ -671,7 +714,7 @@ def render_final_video(
         "-ar", "44100",
         "-ac", "2",
         "-b:a", "192k",
-        "-t", f"{duration:.3f}",
+        "-t", f"{final_duration:.3f}",
         "-movflags", "+faststart",
         str(output_video),
     ])
@@ -693,4 +736,132 @@ def render_final_video(
         output_video,
         file_size_mb,
     )
+    return output_video
+
+
+def extract_video_frame(
+    video_path: Path,
+    output_image: Path,
+    timestamp_sec: float = 0.4,
+) -> bool:
+    """Extracts a single clean frame from a rendered video for cover/thumbnail compositing."""
+    if not shutil.which("ffmpeg") or not Path(video_path).exists():
+        return False
+
+    output_image.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss", f"{max(0.0, timestamp_sec):.2f}",
+        "-i", str(video_path),
+        "-frames:v", "1",
+        str(output_image),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return res.returncode == 0 and output_image.exists() and output_image.stat().st_size > 1024
+    except Exception as e:
+        logger.warning("Failed to extract frame from %s: %s", video_path, e)
+        return False
+
+
+def render_image_clip(
+    image_path: Path,
+    output_video: Path,
+    duration: float = 2.5,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Renders a static image (e.g. chapter title card) into an H.264/AAC clip matching compilation specs."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg executable not found in system PATH.")
+
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    fade_out_start = max(0.2, duration - 0.35)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loop", "1",
+        "-i", str(image_path),
+        "-f", "lavfi",
+        "-i", f"anullsrc=r=44100:cl=stereo:d={duration:.2f}",
+        "-vf", f"scale={width}:{height},fps={config.video_fps},fade=t=in:st=0:d=0.30,fade=t=out:st={fade_out_start:.2f}:d=0.35",
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-level", "4.2",
+        "-preset", "veryfast",
+        "-crf", "19",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-ar", "44100",
+        "-ac", "2",
+        "-b:a", "192k",
+        "-t", f"{duration:.3f}",
+        "-movflags", "+faststart",
+        str(output_video),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        logger.error("render_image_clip stderr:\n%s", proc.stderr[-500:] if proc.stderr else "")
+        raise RuntimeError(f"ffmpeg chapter card clip failed with code {proc.returncode}")
+    return output_video
+
+
+def concat_video_segments(segment_paths: list[Path], output_video: Path) -> Path:
+    """Concatenates uniform-spec H.264/AAC MP4 segments cleanly into a single fast-start MP4."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg executable not found in system PATH.")
+    if not segment_paths:
+        raise ValueError("No video segments provided for concatenation.")
+
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    if output_video.exists():
+        output_video.unlink()
+
+    concat_list = output_video.parent / f"concat_list_{int(time.time())}.txt"
+    try:
+        lines = []
+        for seg in segment_paths:
+            posix_seg = str(Path(seg).resolve()).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{posix_seg}'")
+        concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Stream-copy concat (instant, lossless because all segments share identical codec/fps/sample rate)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(concat_list),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(output_video),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            logger.warning("Stream-copy concat failed (%s); falling back to re-encode concat...", proc.stderr[-200:] if proc.stderr else "")
+            cmd_reencode = [
+                "ffmpeg",
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(concat_list),
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "20",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-ar", "44100",
+                "-ac", "2",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                str(output_video),
+            ]
+            proc2 = subprocess.run(cmd_reencode, capture_output=True, text=True)
+            if proc2.returncode != 0:
+                raise RuntimeError(f"ffmpeg concat failed with code {proc2.returncode}: {proc2.stderr[-400:]}")
+    finally:
+        if concat_list.exists():
+            concat_list.unlink(missing_ok=True)
+
     return output_video

@@ -8,10 +8,11 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import requests
 from src.config import config
+from src.engagement import build_comment_poll
 
 logger = logging.getLogger(__name__)
 
@@ -411,7 +412,276 @@ def verify_and_resolve_proxy(
     return None, "proxy_failed", last_error
 
 
-def upload_via_playwright(video_path: Path, title: str) -> bool:
+def _upload_custom_cover_in_studio(
+    page,
+    search_scopes,
+    cover_path: Path,
+    screenshot_dir: Path,
+) -> bool:
+    """Uploads a profile-grid-only cover image via TikTok Studio's 'Edit cover' -> 'Upload cover' modal.
+
+    Completely non-fatal: if TikTok's Studio DOM varies, closes any open modal cleanly and leaves
+    the default cover so the video upload itself never fails.
+    """
+    if not cover_path or not Path(cover_path).exists():
+        return False
+
+    try:
+        edit_cover_btn = None
+        for s in search_scopes:
+            for sel in [
+                'button:has-text("Edit cover")',
+                'div[role="button"]:has-text("Edit cover")',
+                'span:text-is("Edit cover")',
+                'div[class*="edit-cover"]',
+                'div[class*="cover"] button:has-text("Edit")',
+            ]:
+                try:
+                    el = s.query_selector(sel)
+                    if el and el.is_visible():
+                        edit_cover_btn = el
+                        break
+                except Exception:
+                    pass
+            if edit_cover_btn:
+                break
+
+        if not edit_cover_btn:
+            logger.info("TikTok Studio 'Edit cover' button not visible yet; keeping default video cover.")
+            return False
+
+        logger.info("Opening TikTok Studio 'Edit cover' modal to upload profile-only cover '%s'...", cover_path.name)
+        edit_cover_btn.scroll_into_view_if_needed()
+        edit_cover_btn.click(timeout=4000, force=True)
+        page.wait_for_timeout(1800)
+
+        # Click "Upload cover" tab inside the modal
+        all_scopes = [page] + page.frames
+        for s in all_scopes:
+            for tab_sel in [
+                'div[role="dialog"] button:has-text("Upload cover")',
+                'div[role="dialog"] div:has-text("Upload cover")',
+                'button:has-text("Upload cover")',
+                'span:text-is("Upload cover")',
+                'div[role="tab"]:has-text("Upload cover")',
+            ]:
+                try:
+                    tab = s.query_selector(tab_sel)
+                    if tab and tab.is_visible():
+                        tab.click(timeout=3000, force=True)
+                        logger.info("Switched to 'Upload cover' tab in cover modal.")
+                        page.wait_for_timeout(1000)
+                        break
+                except Exception:
+                    pass
+
+        # Locate image-only file input inside the cover modal (never touch the main video input)
+        cover_attached = False
+        for s in [page] + page.frames:
+            for inp_sel in [
+                'div[role="dialog"] input[type="file"][accept*="image"]',
+                'div[class*="modal"] input[type="file"][accept*="image"]',
+                'input[type="file"][accept*="image"]',
+                'div[role="dialog"] input[type="file"]',
+            ]:
+                try:
+                    inp = s.query_selector(inp_sel)
+                    if inp:
+                        inp.set_input_files(str(cover_path))
+                        try:
+                            inp.evaluate("""(el) => {
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }""")
+                        except Exception:
+                            pass
+                        cover_attached = True
+                        logger.info("Attached profile cover image via selector '%s'.", inp_sel)
+                        break
+                except Exception as e_ci:
+                    logger.debug("Cover input '%s' notice: %s", inp_sel, e_ci)
+            if cover_attached:
+                break
+
+        # Fallback: click upload dropzone button inside modal to trigger file chooser
+        if not cover_attached:
+            for s in [page] + page.frames:
+                for btn_sel in [
+                    'div[role="dialog"] button:has-text("Upload")',
+                    'div[role="dialog"] div:has-text("Upload image")',
+                    'div[role="dialog"] div:has-text("Select image")',
+                ]:
+                    try:
+                        btn = s.query_selector(btn_sel)
+                        if btn and btn.is_visible():
+                            with page.expect_file_chooser(timeout=4000) as fc_info:
+                                btn.click(force=True)
+                            fc_info.value.set_files(str(cover_path))
+                            cover_attached = True
+                            logger.info("Attached profile cover image via file chooser.")
+                            break
+                    except Exception:
+                        pass
+                if cover_attached:
+                    break
+
+        if not cover_attached:
+            logger.warning("Could not find image upload input in cover modal; closing modal cleanly.")
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+            return False
+
+        page.wait_for_timeout(2500)
+        safe_screenshot(page, screenshot_dir / "03a_cover_uploaded.png")
+
+        # Click Confirm / Save button inside cover dialog
+        confirmed = False
+        for s in [page] + page.frames:
+            for confirm_sel in [
+                'div[role="dialog"] button:has-text("Confirm")',
+                'div[role="dialog"] button:has-text("Save")',
+                'button:text-is("Confirm")',
+                'button:text-is("Save")',
+            ]:
+                try:
+                    cbtn = s.query_selector(confirm_sel)
+                    if cbtn and cbtn.is_visible():
+                        cbtn.click(timeout=4000, force=True)
+                        page.wait_for_timeout(1500)
+                        confirmed = True
+                        logger.info("Confirmed profile-only TikTok cover image!")
+                        break
+                except Exception:
+                    pass
+            if confirmed:
+                break
+
+        if not confirmed:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+        return confirmed
+
+    except Exception as e:
+        logger.warning("Custom TikTok cover upload skipped due to non-fatal error: %s", e)
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
+
+
+def _post_tiktok_comment_on_latest_video(
+    page,
+    tiktok_handle: str,
+    comment_text: str,
+    screenshot_dir: Path,
+) -> bool:
+    """Navigates to the creator's newest video on TikTok and posts the automatic poll comment.
+
+    Completely non-fatal: if TikTok has not indexed the new upload yet or the comment box is
+    unavailable, logs a notice and returns False without failing the video upload.
+    """
+    if not comment_text or not tiktok_handle:
+        return False
+
+    handle_clean = tiktok_handle.strip().lstrip("@")
+    profile_url = f"https://www.tiktok.com/@{handle_clean}"
+    try:
+        logger.info("Waiting 8s for TikTok to index published video before posting automatic comment poll...")
+        page.wait_for_timeout(8000)
+        page.goto(profile_url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(4000)
+
+        # Find the newest video tile link on the profile grid
+        video_link = page.query_selector(f'a[href*="/@{handle_clean}/video/"]') or page.query_selector('a[href*="/video/"]')
+        if not video_link:
+            logger.info("Could not locate newest video tile on %s yet; skipping automatic TikTok comment poll.", profile_url)
+            return False
+
+        href = video_link.get_attribute("href") or ""
+        if href.startswith("/"):
+            href = f"https://www.tiktok.com{href}"
+        if href:
+            logger.info("Opening newest TikTok video to post comment poll: %s", href)
+            page.goto(href, wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(3500)
+        else:
+            video_link.click(timeout=5000, force=True)
+            page.wait_for_timeout(3500)
+
+        # Locate comment box
+        comment_box = None
+        for sel in [
+            'div[data-e2e="comment-input"] div[contenteditable="true"]',
+            'div[contenteditable="true"][aria-label*="comment" i]',
+            'div[class*="CommentInput"] div[contenteditable="true"]',
+            'div[data-e2e="comment-input"]',
+        ]:
+            try:
+                el = page.query_selector(sel)
+                if el and el.is_visible():
+                    comment_box = el
+                    break
+            except Exception:
+                pass
+
+        if not comment_box:
+            logger.info("TikTok comment input box not found; skipping automatic comment poll.")
+            safe_screenshot(page, screenshot_dir / "06_comment_box_missing.png")
+            return False
+
+        comment_box.click(timeout=4000, force=True)
+        page.wait_for_timeout(400)
+        # Replace newlines with spaces/separator cleanly for single-line TikTok comment composer
+        single_line_poll = " | ".join(line.strip() for line in comment_text.splitlines() if line.strip())
+        if len(single_line_poll) > 150:
+            single_line_poll = single_line_poll[:147].rstrip() + "..."
+        page.keyboard.type(single_line_poll, delay=15)
+        page.wait_for_timeout(500)
+
+        # Click Post comment button
+        posted = False
+        for post_sel in [
+            'div[data-e2e="comment-post"]',
+            'button[data-e2e="comment-post"]',
+            'div[role="button"]:text-is("Post")',
+            'button:text-is("Post")',
+        ]:
+            try:
+                pbtn = page.query_selector(post_sel)
+                if pbtn and pbtn.is_visible():
+                    pbtn.click(timeout=4000, force=True)
+                    page.wait_for_timeout(2500)
+                    posted = True
+                    break
+            except Exception:
+                pass
+
+        if not posted:
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(2000)
+            posted = True
+
+        safe_screenshot(page, screenshot_dir / "06_comment_poll_posted.png")
+        logger.info("Posted automatic TikTok comment poll: '%s'", single_line_poll)
+        return True
+
+    except Exception as e:
+        logger.warning("Automatic TikTok comment poll skipped (non-fatal): %s", e)
+        return False
+
+
+def upload_via_playwright(
+    video_path: Path,
+    title: str,
+    cover_path: Optional[Path] = None,
+    comment_poll_text: Optional[str] = None,
+):
     """Uploads video using Playwright headless browser with session cookies or full cookie export."""
     has_session = bool(config.tiktok_session_id and config.tiktok_session_id.strip())
     has_cookies = bool(config.tiktok_cookies and config.tiktok_cookies.strip())
@@ -815,11 +1085,10 @@ def upload_via_playwright(video_path: Path, title: str) -> bool:
                 except Exception:
                     pass
 
-            clean_title = title.strip()
-            if len(clean_title) > 100:
-                clean_title = clean_title[:97] + "..."
-            tags_str = " ".join(config.hashtags)
-            full_caption = f"{clean_title}\n\n{tags_str}"
+            full_caption = build_caption(title)
+            caption_parts = full_caption.split("\n\n", 1)
+            clean_title = caption_parts[0]
+            tags_str = caption_parts[1] if len(caption_parts) > 1 else " ".join(config.hashtags)
 
             # Clear any error popups or overlays before editing caption
             handle_error_or_retry(search_scopes)
@@ -871,6 +1140,15 @@ def upload_via_playwright(video_path: Path, title: str) -> bool:
                 logger.warning("Could not find dedicated caption element; checking generic inputs.")
 
             safe_screenshot(page, screenshot_dir / "03_caption_entered.png")
+
+            # Upload profile-only cover image with large PART 1 / PART 2 badge (non-fatal)
+            if cover_path and config.tiktok_upload_profile_cover:
+                _upload_custom_cover_in_studio(
+                    page=page,
+                    search_scopes=search_scopes,
+                    cover_path=cover_path,
+                    screenshot_dir=screenshot_dir,
+                )
 
             # Configure Privacy Level ("Only you" / "Private" for manual phone draft review)
             if config.tiktok_privacy_level in ("SELF_ONLY", "PRIVATE", "private", "self", "draft"):
@@ -1110,6 +1388,16 @@ def upload_via_playwright(video_path: Path, title: str) -> bool:
 
                 safe_screenshot(page, screenshot_dir / "05_final_published.png")
                 logger.info("Playwright auto-publish workflow completed successfully.")
+
+                # Optional: post automatic engagement poll comment on the newly published video
+                if comment_poll_text and config.auto_comment_poll and config.tiktok_privacy_level not in ("SELF_ONLY", "PRIVATE", "private", "self", "draft"):
+                    _post_tiktok_comment_on_latest_video(
+                        page=page,
+                        tiktok_handle=config.tiktok_handle,
+                        comment_text=comment_poll_text,
+                        screenshot_dir=screenshot_dir,
+                    )
+
                 browser.close()
                 return True, "success", "Video published successfully via Playwright."
             else:
@@ -1127,24 +1415,45 @@ def upload_via_playwright(video_path: Path, title: str) -> bool:
 # Master Publishing Router
 # -----------------------------------------------------------------------------
 
-def publish_to_tiktok(video_path: Path, title: str, dry_run: bool = False) -> Dict[str, str]:
+def publish_to_tiktok(
+    video_path: Path,
+    title: str,
+    dry_run: bool = False,
+    cover_path: Optional[Path] = None,
+    category: str = "auto",
+    part_num: int = 0,
+    post_comment_poll: Optional[bool] = None,
+) -> Dict[str, Any]:
     """Publishes video to TikTok using the configured primary method with automated fallback.
 
     Args:
         video_path: Local path to the rendered video file.
         title: Video title used for caption and hashtags.
         dry_run: When True, simulates upload without calling TikTok APIs or browser.
+        cover_path: Optional profile-grid-only cover image (uploaded via Playwright Studio).
+        category: Story category used to tailor the automatic comment poll.
+        part_num: Part number (1, 2, or 0 for standalone) used for comment poll tailoring.
+        post_comment_poll: Whether to auto-post a comment poll after publishing (defaults to config).
 
     Returns:
         Dict detailing upload status and method used.
     """
+    should_comment = config.auto_comment_poll if post_comment_poll is None else post_comment_poll
+    poll_text = (
+        build_comment_poll(title=title, category=category, platform="tiktok", part_num=part_num)
+        if should_comment
+        else None
+    )
+
     if dry_run:
         logger.info("[DRY-RUN] Simulating TikTok upload for '%s'. No network calls made.", video_path.name)
         return {
             "status": "simulated",
             "method": "dry_run",
             "video_path": str(video_path),
+            "cover_path": str(cover_path) if cover_path else None,
             "caption": build_caption(title),
+            "comment_poll": poll_text,
         }
 
     # 1. Try Official TikTok API (Method A)
@@ -1158,6 +1467,7 @@ def publish_to_tiktok(video_path: Path, title: str, dry_run: bool = False) -> Di
                 "status": "success",
                 "method": "official_api",
                 "video_path": str(video_path),
+                "cover_path": str(cover_path) if cover_path else None,
             }
         api_failure_reason = res_api[1] if isinstance(res_api, tuple) else "api_failed"
         api_msg = res_api[2] if isinstance(res_api, tuple) else "TikTok API upload failed"
@@ -1172,13 +1482,20 @@ def publish_to_tiktok(video_path: Path, title: str, dry_run: bool = False) -> Di
                 logger.info("Retrying Playwright upload (attempt %d/%d) after brief pause...", attempt, max_attempts)
                 time.sleep(10)
 
-            res_pw = upload_via_playwright(video_path, title)
+            res_pw = upload_via_playwright(
+                video_path,
+                title,
+                cover_path=cover_path,
+                comment_poll_text=poll_text,
+            )
             pw_ok = res_pw[0] if isinstance(res_pw, tuple) else bool(res_pw)
             if pw_ok:
                 return {
                     "status": "success",
                     "method": "playwright_session",
                     "video_path": str(video_path),
+                    "cover_path": str(cover_path) if cover_path else None,
+                    "comment_poll": poll_text,
                 }
             pw_reason = res_pw[1] if isinstance(res_pw, tuple) else "playwright_failed"
             pw_msg = res_pw[2] if isinstance(res_pw, tuple) else "Playwright upload failed"
@@ -1193,6 +1510,7 @@ def publish_to_tiktok(video_path: Path, title: str, dry_run: bool = False) -> Di
             "reason": pw_reason,
             "message": pw_msg,
             "video_path": str(video_path),
+            "cover_path": str(cover_path) if cover_path else None,
         }
 
     # No valid publish credentials found
@@ -1203,4 +1521,5 @@ def publish_to_tiktok(video_path: Path, title: str, dry_run: bool = False) -> Di
         "reason": "no_credentials",
         "message": "Configure TIKTOK_ACCESS_TOKEN, TIKTOK_COOKIES, or TIKTOK_SESSION_ID in secrets to enable auto-posting.",
         "video_path": str(video_path),
+        "cover_path": str(cover_path) if cover_path else None,
     }

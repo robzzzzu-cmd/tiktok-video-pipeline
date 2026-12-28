@@ -406,11 +406,12 @@ def generate_reddit_card(
     if len(title_clean) > 155:
         title_clean = title_clean[:152].rstrip() + "..."
 
-    # Card dimensions (at 2x)
-    card_w = 980 * S
+    # Card dimensions (at 2x) — supports both 9:16 vertical and 16:9 widescreen canvases
+    is_landscape = canvas_w > canvas_h
+    card_w = (min(1320, int(canvas_w * 0.72)) if is_landscape else 980) * S
     card_x = (hi_w - card_w) // 2
-    pad_x = 38 * S
-    pad_y = 34 * S
+    pad_x = (46 if is_landscape else 38) * S
+    pad_y = (38 if is_landscape else 34) * S
     max_text_w = card_w - (pad_x * 2)
 
     wrapped_lines = _wrap_text(title_clean, title_font, max_text_w)
@@ -437,8 +438,11 @@ def generate_reddit_card(
         + pad_y
     )
 
-    # Center-upper focal placement (clear of TikTok top bar and bottom caption)
-    card_y = max(420 * S, (hi_h // 2) - (card_h // 2) - (100 * S))
+    # Center-upper focal placement for 9:16 vertical; true center for 16:9 widescreen
+    if is_landscape:
+        card_y = max(60 * S, (hi_h - card_h) // 2)
+    else:
+        card_y = max(420 * S, (hi_h // 2) - (card_h // 2) - (100 * S))
 
     # Color Palette (High-Contrast Crisp Reddit White Card)
     card_bg = (255, 255, 255, 252)
@@ -654,4 +658,278 @@ def generate_reddit_card(
     final_img.save(str(output_path), "PNG")
     logger.info("Generated high-visibility Reddit Card graphic (%s) at: %s", wm_label, output_path)
 
+    return output_path
+
+
+def generate_tiktok_profile_cover(
+    title: str,
+    part_num: int = 1,
+    subreddit: str = "r/AITAH",
+    category: str = "aitah",
+    output_path: Optional[Path] = None,
+    base_frame_path: Optional[Path] = None,
+    tiktok_handle: Optional[str] = None,
+    canvas_size: Tuple[int, int] = (1080, 1920),
+) -> Path:
+    """Generates a profile-grid-only TikTok cover with a large scannable PART 1 / PART 2 badge.
+
+    This image is ONLY uploaded as the TikTok cover (profile thumbnail) and is NOT baked into
+    the video itself, preserving the clean in-video aesthetic while making Part 1 / Part 2
+    instantly identifiable on the 3-column mobile profile grid.
+    """
+    canvas_w, canvas_h = canvas_size
+    if output_path is None:
+        output_path = config.output_dir / f"tiktok_profile_cover_part{part_num}.png"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Start from the actual opening video frame (background + normal Reddit card) if available
+    if base_frame_path and Path(base_frame_path).exists():
+        with Image.open(base_frame_path) as raw:
+            base = raw.convert("RGBA").resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
+    else:
+        # Fallback: sleek dark gradient backdrop + freshly rendered Reddit card
+        base = Image.new("RGBA", (canvas_w, canvas_h), (18, 24, 38, 255))
+        card_tmp = output_path.parent / f"_tmp_cover_card_p{part_num}.png"
+        try:
+            generate_reddit_card(
+                title=title,
+                subreddit=subreddit,
+                part_num=part_num,
+                category=category,
+                output_path=card_tmp,
+                canvas_size=canvas_size,
+                tiktok_handle=tiktok_handle,
+            )
+            with Image.open(card_tmp) as card_img:
+                base.alpha_composite(card_img.convert("RGBA"))
+        finally:
+            if card_tmp.exists():
+                card_tmp.unlink(missing_ok=True)
+
+    # 2. Supersampled bold profile badge placed inside the 3:4 profile grid crop safe zone
+    #    (above the Reddit card so it never covers the card title and is never cropped on mobile)
+    S = 2
+    overlay_hi = Image.new("RGBA", (canvas_w * S, canvas_h * S), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay_hi)
+
+    if part_num == 1:
+        badge_text = "PART 1"
+        badge_fill = (255, 69, 0, 255)        # Vibrant Reddit Orange-Red
+        badge_glow = (255, 130, 60, 255)
+    elif part_num >= 2:
+        badge_text = f"PART {part_num}"
+        badge_fill = (37, 99, 235, 255)       # Electric Royal Blue
+        badge_glow = (96, 165, 250, 255)
+    else:
+        badge_text = "FULL STORY"
+        badge_fill = (220, 38, 38, 255)       # Crisp Crimson
+        badge_glow = (248, 113, 113, 255)
+
+    badge_font = _load_font(
+        config.fonts_dir / "Montserrat-ExtraBold.ttf",
+        size=74 * S,
+        weight="extrabold",
+    )
+    tw, th = _text_size(badge_font, badge_text)
+    pill_w = max(440 * S, tw + 110 * S)
+    pill_h = max(124 * S, th + 54 * S)
+    pill_x = (canvas_w * S - pill_w) // 2
+    # Position at y=340px (1x): safely below TikTok's 3:4 grid top crop (~240px) and above the card (~560px)
+    pill_y = 335 * S
+    radius = pill_h // 2
+
+    # Deep floating shadow for legibility on any bright/busy cooking frame
+    for expand, off_y, alpha in ((22 * S, 16 * S, 95), (12 * S, 10 * S, 130), (4 * S, 5 * S, 160)):
+        draw.rounded_rectangle(
+            [
+                pill_x - expand // 2,
+                pill_y + off_y - expand // 3,
+                pill_x + pill_w + expand // 2,
+                pill_y + pill_h + off_y + expand // 3,
+            ],
+            radius=radius + expand // 4,
+            fill=(0, 0, 0, alpha),
+        )
+
+    # Outer crisp white stroke + vibrant filled pill
+    draw.rounded_rectangle(
+        [pill_x - 6 * S, pill_y - 6 * S, pill_x + pill_w + 6 * S, pill_y + pill_h + 6 * S],
+        radius=radius + 6 * S,
+        fill=(255, 255, 255, 255),
+    )
+    draw.rounded_rectangle(
+        [pill_x, pill_y, pill_x + pill_w, pill_y + pill_h],
+        radius=radius,
+        fill=badge_fill,
+        outline=badge_glow,
+        width=4 * S,
+    )
+
+    # Crisp centered ExtraBold white label with subtle text shadow
+    text_x = pill_x + (pill_w - tw) // 2
+    text_y = pill_y + (pill_h - th) // 2 - 6 * S
+    draw.text((text_x + 3 * S, text_y + 4 * S), badge_text, fill=(0, 0, 0, 120), font=badge_font)
+    draw.text((text_x, text_y), badge_text, fill=(255, 255, 255, 255), font=badge_font)
+
+    overlay = overlay_hi.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
+    base.alpha_composite(overlay)
+
+    # Save as PNG or JPEG depending on extension
+    if output_path.suffix.lower() in (".jpg", ".jpeg"):
+        base.convert("RGB").save(str(output_path), "JPEG", quality=94)
+    else:
+        base.save(str(output_path), "PNG")
+
+    logger.info("Generated TikTok profile-only cover (%s) at: %s", badge_text, output_path)
+    return output_path
+
+
+def generate_chapter_card(
+    story_index: int,
+    total_stories: int,
+    title: str,
+    subreddit: str = "r/AITAH",
+    output_path: Optional[Path] = None,
+    canvas_size: Tuple[int, int] = (1920, 1080),
+) -> Path:
+    """Generates a clean 16:9 chapter transition card for YouTube long-form compilations."""
+    w, h = canvas_size
+    if output_path is None:
+        output_path = config.temp_dir / f"chapter_card_{story_index}.png"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    img = Image.new("RGBA", (w, h), (13, 18, 30, 255))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle layered dark studio gradient bands
+    for band_y in range(0, h, 8):
+        ratio = band_y / max(1, h)
+        r = int(12 + 16 * ratio)
+        g = int(16 + 18 * ratio)
+        b = int(28 + 26 * ratio)
+        draw.rectangle([0, band_y, w, band_y + 8], fill=(r, g, b, 255))
+
+    label_font = _load_font(config.fonts_dir / "Montserrat-ExtraBold.ttf", size=44, weight="extrabold")
+    sub_font = _load_font(None, size=32, weight="semibold")
+    title_font = _load_font(config.fonts_dir / "Montserrat-ExtraBold.ttf", size=62, weight="extrabold")
+
+    sub_clean = subreddit.strip()
+    if not sub_clean.startswith("r/"):
+        sub_clean = f"r/{sub_clean}"
+
+    # Top chapter pill
+    pill_text = f"STORY {story_index} OF {total_stories}"
+    ptw, pth = _text_size(label_font, pill_text)
+    pill_w = ptw + 72
+    pill_h = pth + 34
+    pill_x = (w - pill_w) // 2
+    pill_y = 220
+    draw.rounded_rectangle(
+        [pill_x, pill_y, pill_x + pill_w, pill_y + pill_h],
+        radius=pill_h // 2,
+        fill=(255, 69, 0, 255),
+    )
+    draw.text((pill_x + (pill_w - ptw) // 2, pill_y + (pill_h - pth) // 2 - 4), pill_text, fill=(255, 255, 255, 255), font=label_font)
+
+    # Subreddit tag
+    stw, sth = _text_size(sub_font, sub_clean)
+    draw.text(((w - stw) // 2, pill_y + pill_h + 28), sub_clean, fill=(148, 163, 184, 255), font=sub_font)
+
+    # Centered wrapped story title
+    clean_title = title.strip()
+    if len(clean_title) > 130:
+        clean_title = clean_title[:127].rstrip() + "..."
+    lines = _wrap_text(clean_title, title_font, max_width=int(w * 0.78))[:4]
+    line_h = 82
+    start_y = pill_y + pill_h + 110
+    for idx, line in enumerate(lines):
+        ltw, _ = _text_size(title_font, line)
+        draw.text(((w - ltw) // 2, start_y + idx * line_h), line, fill=(255, 255, 255, 255), font=title_font)
+
+    img.convert("RGB").save(str(output_path), "PNG")
+    return output_path
+
+
+def generate_youtube_thumbnail(
+    lead_title: str,
+    story_count: int,
+    total_minutes: int,
+    subreddit: str = "r/AITAH",
+    output_path: Optional[Path] = None,
+    background_frame_path: Optional[Path] = None,
+    tiktok_handle: Optional[str] = None,
+) -> Path:
+    """Generates a high-CTR 1280x720 YouTube compilation thumbnail."""
+    w, h = 1280, 720
+    if output_path is None:
+        output_path = config.output_dir / "youtube_compilation_thumbnail.jpg"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Background canvas
+    if background_frame_path and Path(background_frame_path).exists():
+        with Image.open(background_frame_path) as raw:
+            bg = raw.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+        # Darken slightly so the white Reddit card and bright badges pop
+        dim = Image.new("RGBA", (w, h), (10, 14, 24, 150))
+        bg.alpha_composite(dim)
+    else:
+        bg = Image.new("RGBA", (w, h), (16, 22, 36, 255))
+        draw_bg = ImageDraw.Draw(bg)
+        for y in range(0, h, 6):
+            ratio = y / h
+            draw_bg.rectangle(
+                [0, y, w, y + 6],
+                fill=(int(18 + 26 * ratio), int(20 + 18 * ratio), int(38 + 24 * ratio), 255),
+            )
+
+    # 2. Render crisp widescreen Reddit Card for the lead hook story
+    card_tmp = output_path.parent / "_tmp_yt_thumb_card.png"
+    try:
+        generate_reddit_card(
+            title=lead_title,
+            subreddit=subreddit,
+            part_num=0,
+            category="aitah",
+            output_path=card_tmp,
+            canvas_size=(1920, 1080),
+            tiktok_handle=tiktok_handle,
+        )
+        with Image.open(card_tmp) as card_img:
+            card_resized = card_img.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+            bg.alpha_composite(card_resized)
+    finally:
+        if card_tmp.exists():
+            card_tmp.unlink(missing_ok=True)
+
+    draw = ImageDraw.Draw(bg)
+    top_font = _load_font(config.fonts_dir / "Montserrat-ExtraBold.ttf", size=44, weight="extrabold")
+    bot_font = _load_font(config.fonts_dir / "Montserrat-ExtraBold.ttf", size=34, weight="extrabold")
+
+    # 3. Top-center bold marathon banner
+    top_label = f"{max(1, total_minutes)}+ MIN REDDIT STORIES"
+    ttw, tth = _text_size(top_font, top_label)
+    tw_box = ttw + 70
+    th_box = tth + 30
+    tx = (w - tw_box) // 2
+    ty = 26
+    draw.rounded_rectangle([tx - 4, ty - 4, tx + tw_box + 4, ty + th_box + 4], radius=th_box // 2 + 4, fill=(255, 255, 255, 255))
+    draw.rounded_rectangle([tx, ty, tx + tw_box, ty + th_box], radius=th_box // 2, fill=(239, 68, 68, 255))
+    draw.text((tx + (tw_box - ttw) // 2, ty + (th_box - tth) // 2 - 4), top_label, fill=(255, 255, 255, 255), font=top_font)
+
+    # 4. Bottom-center story count badge
+    bot_label = f"{story_count} INSANE STORIES • FULL COMPILATION"
+    btw, bth = _text_size(bot_font, bot_label)
+    bw_box = btw + 64
+    bh_box = bth + 26
+    bx = (w - bw_box) // 2
+    by = h - bh_box - 28
+    draw.rounded_rectangle([bx, by, bx + bw_box, by + bh_box], radius=bh_box // 2, fill=(250, 204, 21, 255))
+    draw.text((bx + (bw_box - btw) // 2, by + (bh_box - bth) // 2 - 3), bot_label, fill=(15, 20, 25, 255), font=bot_font)
+
+    if output_path.suffix.lower() in (".jpg", ".jpeg"):
+        bg.convert("RGB").save(str(output_path), "JPEG", quality=92)
+    else:
+        bg.save(str(output_path), "PNG")
+
+    logger.info("Generated YouTube 1280x720 compilation thumbnail at: %s", output_path)
     return output_path

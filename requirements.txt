@@ -18,6 +18,11 @@ praw>=7.7.1
 playwright>=1.44.0
 playwright-stealth>=1.0.6
 
+# YouTube Data API v3 (Shorts + Long-Form Compilation Publishing)
+google-api-python-client>=2.140.0
+google-auth>=2.32.0
+google-auth-oauthlib>=1.2.1
+
 # Configuration & Utilities
 pydantic>=2.7.0
 python-dotenv>=1.0.1

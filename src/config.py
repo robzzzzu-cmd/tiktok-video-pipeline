@@ -20,8 +20,14 @@ class PipelineConfig(BaseModel):
     # Paths
     project_root: Path = Field(default=PROJECT_ROOT)
     output_dir: Path = Field(default=PROJECT_ROOT / "output")
+    data_dir: Path = Field(default=PROJECT_ROOT / "data")
     fonts_dir: Path = Field(default=PROJECT_ROOT / "fonts")
     temp_dir: Path = Field(default=PROJECT_ROOT / "temp")
+    youtube_catalog_path: Path = Field(
+        default_factory=lambda: Path(
+            os.getenv("YOUTUBE_CATALOG_PATH", str(PROJECT_ROOT / "data" / "youtube_catalog.json"))
+        )
+    )
 
     # API Keys & Secrets
     gemini_api_key: Optional[str] = Field(
@@ -72,6 +78,46 @@ class PipelineConfig(BaseModel):
     )
     tiktok_proxy_password: Optional[str] = Field(
         default_factory=lambda: os.getenv("TIKTOK_PROXY_PASSWORD") or os.getenv("PROXY_PASSWORD")
+    )
+    tiktok_upload_profile_cover: bool = Field(
+        default_factory=lambda: os.getenv("TIKTOK_UPLOAD_PROFILE_COVER", "true").lower() in ("true", "1", "yes")
+    )
+    auto_comment_poll: bool = Field(
+        default_factory=lambda: os.getenv("AUTO_COMMENT_POLL", "true").lower() in ("true", "1", "yes")
+    )
+
+    # YouTube Publishing & Long-Form Compilation Settings
+    youtube_enabled: bool = Field(
+        default_factory=lambda: os.getenv("YOUTUBE_ENABLED", "true").lower() in ("true", "1", "yes")
+    )
+    youtube_client_id: Optional[str] = Field(
+        default_factory=lambda: os.getenv("YOUTUBE_CLIENT_ID")
+    )
+    youtube_client_secret: Optional[str] = Field(
+        default_factory=lambda: os.getenv("YOUTUBE_CLIENT_SECRET")
+    )
+    youtube_refresh_token: Optional[str] = Field(
+        default_factory=lambda: os.getenv("YOUTUBE_REFRESH_TOKEN")
+    )
+    youtube_privacy_status: str = Field(
+        default_factory=lambda: os.getenv("YOUTUBE_PRIVACY_STATUS", "public")  # 'public', 'unlisted', or 'private'
+    )
+    youtube_short_max_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("YOUTUBE_SHORT_MAX_SECONDS", "178.0"))
+    )
+    yt_compilation_min_seconds: int = Field(
+        default_factory=lambda: int(os.getenv("YT_COMPILATION_MIN_SECONDS", "1800"))  # 30 minutes
+    )
+    yt_compilation_width: int = 1920
+    yt_compilation_height: int = 1080
+    youtube_hashtags: List[str] = Field(
+        default_factory=lambda: [
+            "#Shorts",
+            "#redditstories",
+            "#storytime",
+            "#aitah",
+            "#redditreadings",
+        ]
     )
 
     # YouTube Background Video & Footage Library
@@ -136,10 +182,10 @@ class PipelineConfig(BaseModel):
 
     # Story & Voice Settings
     video_length: str = Field(
-        default_factory=lambda: os.getenv("VIDEO_LENGTH", "multipart")  # 'multipart' (Part 1 & Part 2 >=1.5m each), 'short' (~70-85s), or 'full' (~2-2.5m)
+        default_factory=lambda: os.getenv("VIDEO_LENGTH", "multipart")  # 'multipart' (Part 1 & Part 2 >=75s each, full <=3m for YT Shorts), 'short' (~70-85s), or 'full' (~2-2.5m)
     )
     min_part_words: int = Field(
-        default_factory=lambda: int(os.getenv("MIN_PART_WORDS", "420"))  # Part 1 target word floor (>=100s @ ~240 WPM / +24% rate)
+        default_factory=lambda: int(os.getenv("MIN_PART_WORDS", "300"))  # Part 1 target word floor (>=75s @ ~240 WPM / +24% rate)
     )
     tiktok_handle: str = Field(
         default_factory=lambda: os.getenv("TIKTOK_HANDLE", "1jevan1")
@@ -179,7 +225,7 @@ class PipelineConfig(BaseModel):
         default_factory=lambda: int(
             os.getenv(
                 "TARGET_WORDS_MIN",
-                "800" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
+                "600" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
                 else ("275" if os.getenv("VIDEO_LENGTH") == "short" else "500")
             )
         )
@@ -188,7 +234,7 @@ class PipelineConfig(BaseModel):
         default_factory=lambda: int(
             os.getenv(
                 "TARGET_WORDS_MAX",
-                "1050" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
+                "710" if os.getenv("VIDEO_LENGTH", "multipart") in ("multipart", "multi_part", "two_part", "twopart")
                 else ("340" if os.getenv("VIDEO_LENGTH") == "short" else "600")
             )
         )
